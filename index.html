@@ -689,6 +689,12 @@
     let timerInterval = null;
     let isTimerRunning = false;
 
+    // Отмена устаревших таймеров и загрузок
+    let session = 0;
+    let spinTimeout = null;
+    let lastTurn = null;
+    let confirmNext = null;
+
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
 
     const elements = {
@@ -712,7 +718,7 @@
     });
 
     function goToModeSelection() {
-      stopTimer();
+      cancelPending();
       isGameStarted = false;
       
       // Сброс прогресса классического режима и настроек таймера в дефолт (включен)
@@ -906,6 +912,7 @@
     }
 
     function updateCounter() {
+      resetNextConfirm();
       elements.taskCount.textContent = usedTasks.length;
       elements.totalTasks.textContent = totalTasks;
       
@@ -923,185 +930,104 @@
     }
 
     // --- ЗАГРУЗКА ДАННЫХ ---
-    
-    // 1. CLASSIC MODE
-    async function loadCurrentLevel() {
+    function resetNextConfirm() {
+      clearTimeout(confirmNext);
+      confirmNext = null;
+      elements.nextLevelBtn.textContent = 'Дальше (→)';
+    }
+
+    // Отменяет вращение, таймер и всё, что ещё грузится
+    function cancelPending() {
+      session++;
+      clearTimeout(spinTimeout);
+      resetNextConfirm();
       stopTimer();
+      isSpinning = false;
+      isDataLoaded = false;
+      currentTask = null;
+    }
+
+    async function fetchJson(file) {
+      const res = await fetch(file);
+      if (!res.ok) throw new Error(`${file} не найден`);
+      return res.json();
+    }
+
+    async function loadLevels(levels) {
+      const groups = await Promise.all(levels.map(async lvl => {
+        if (lvl.type === 'mutual') {
+          return (await fetchJson(lvl.file)).map(url => ({ url, target: 'mutual', lvl }));
+        }
+        const [man, woman] = await Promise.all(lvl.files.map(fetchJson));
+        return [
+          ...man.map(url => ({ url, target: 'man', lvl })),
+          ...woman.map(url => ({ url, target: 'woman', lvl }))
+        ];
+      }));
+      return groups.flat();
+    }
+
+    function submodeLevels() {
+      if (randomSubmode === 'sex') return LEVELS.filter(l => l.id === '10');
+      if (randomSubmode === 'orgasm') return LEVELS.filter(l => l.id === '11');
+      return LEVELS.filter(l => l.id !== '10' && l.id !== '11');
+    }
+
+    async function loadGame(levels, message, apply) {
+      cancelPending();
+      const mySession = session;
+      usedTasks = [];
+      totalTasks = 0;
       elements.skipBtn.disabled = true;
       elements.targetLabel.classList.remove('visible');
-      elements.gifWrapper.innerHTML = '<div class="message loading">Загрузка уровня...</div>';
-      
+      elements.wheelContainer.classList.remove('disabled');
+      elements.gifWrapper.innerHTML = `<div class="message loading">${message}</div>`;
+
       try {
+        const tasks = await loadLevels(levels);
+        if (mySession !== session) return;
+        noTimerUrls = new Set(tasks.filter(t => t.lvl.noTimer).map(t => t.url));
+        totalTasks = tasks.length;
+        apply(tasks, target => tasks.filter(t => t.target === target).map(t => t.url));
+        updateCounter();
+        elements.timerDisplay.textContent = timerToggle.checked ? '--:--' : '';
+        elements.gifWrapper.innerHTML = '<div class="message">Задания загружены!<br>Крутите колесо.</div>';
+        checkGameStatus();
+        isDataLoaded = true;
+      } catch (error) {
+        if (mySession !== session) return;
+        elements.gifWrapper.innerHTML = `<div class="error message">❌ Ошибка загрузки: ${error.message}<br>Вернитесь в меню и попробуйте снова.</div>`;
+      }
+    }
+
+    function loadCurrentLevel() {
+      return loadGame([currentLevel], 'Загрузка уровня...', (tasks, by) => {
         if (currentLevel.type === 'mutual') {
-          const response = await fetch(currentLevel.file);
-          if (!response.ok) throw new Error(`${currentLevel.file} не найден`);
-          tasksData = await response.json();
-          usedTasks = [];
-          totalTasks = tasksData.length;
+          tasksData = by('mutual');
           updateWheelUI('mutual');
         } else {
-          const [manData, womanData] = await Promise.all([
-            fetch(currentLevel.files[0]).then(r => r.json()),
-            fetch(currentLevel.files[1]).then(r => r.json())
-          ]);
-          tasksData = { man: manData, woman: womanData };
-          usedTasks = [];
-          totalTasks = manData.length + womanData.length;
-          
+          tasksData = { man: by('man'), woman: by('woman') };
           currentGenderIndex = 0;
           updateWheelUI('man');
         }
-        
-        updateCounter();
-        elements.timerDisplay.textContent = timerToggle.checked ? '--:--' : '';
-        elements.gifWrapper.innerHTML = `<div class="message">Уровень загружен!<br>Крутите колесо.</div>`;
-        checkGameStatus();
-        isDataLoaded = true;
-      } catch (error) {
-        elements.gifWrapper.innerHTML = `<div class="error message">❌ Ошибка: ${error.message}</div>`;
-      }
+      });
     }
 
-    // 2. RANDOM MODE
-    async function loadRandomGame() {
-      stopTimer();
-      elements.skipBtn.disabled = true;
-      elements.targetLabel.classList.remove('visible');
-      elements.gifWrapper.innerHTML = '<div class="message loading">Сбор заданий...</div>';
-      randomModeData = { man: [], woman: [], mutual: [] };
-      usedTasks = [];
-      noTimerUrls = new Set();
-      
-      let targetLevels = [];
-      if (randomSubmode === 'sex') {
-        targetLevels = LEVELS.filter(lvl => lvl.id === '10');
-      } else if (randomSubmode === 'orgasm') {
-        targetLevels = LEVELS.filter(lvl => lvl.id === '11');
-      } else {
-        targetLevels = LEVELS.filter(lvl => lvl.id !== '10' && lvl.id !== '11');
-      }
-
-      try {
-        const fetchPromises = targetLevels.map(async lvl => {
-          if (lvl.type === 'mutual') {
-            const res = await fetch(lvl.file);
-            if (res.ok) {
-                const data = await res.json();
-                randomModeData.mutual.push(...data);
-                if (lvl.noTimer) data.forEach(url => noTimerUrls.add(url));
-            }
-          } else {
-            const resMan = await fetch(lvl.files[0]);
-            if (resMan.ok) {
-                const data = await resMan.json();
-                randomModeData.man.push(...data);
-                if (lvl.noTimer) data.forEach(url => noTimerUrls.add(url));
-            }
-            const resWoman = await fetch(lvl.files[1]);
-            if (resWoman.ok) {
-                const data = await resWoman.json();
-                randomModeData.woman.push(...data);
-                if (lvl.noTimer) data.forEach(url => noTimerUrls.add(url));
-            }
-          }
-        });
-
-        await Promise.all(fetchPromises);
-        totalTasks = randomModeData.man.length + randomModeData.woman.length + randomModeData.mutual.length;
-        
-        if (randomModeData.man.length > 0) currentTurnType = 'man';
-        else if (randomModeData.woman.length > 0) currentTurnType = 'woman';
-        else currentTurnType = 'mutual';
-
+    function loadRandomGame() {
+      return loadGame(submodeLevels(), 'Сбор заданий...', (tasks, by) => {
+        randomModeData = { man: by('man'), woman: by('woman'), mutual: by('mutual') };
+        currentTurnType = ['man', 'woman', 'mutual'].find(t => randomModeData[t].length) || 'man';
         updateWheelUI(currentTurnType);
-        updateCounter();
-        elements.timerDisplay.textContent = timerToggle.checked ? '--:--' : '';
-        elements.gifWrapper.innerHTML = `<div class="message">Задания загружены!<br>Крутите колесо.</div>`;
-        checkGameStatus();
-        isDataLoaded = true;
-      } catch (error) {
-        elements.gifWrapper.innerHTML = `<div class="error message">❌ Ошибка загрузки: ${error.message}</div>`;
-      }
+      });
     }
 
-    // 3. FULL RANDOM MODE
-    async function loadFullRandomGame() {
-      stopTimer();
-      elements.skipBtn.disabled = true;
-      elements.targetLabel.classList.remove('visible');
-      elements.gifWrapper.innerHTML = '<div class="message loading">Сбор всех заданий...</div>';
-      allFullRandomTasks = [];
-      fullRandomOrgasmData = { man: [], woman: [] };
-      usedTasks = [];
-      noTimerUrls = new Set();
-      
-      let targetLevels = [];
-      if (randomSubmode === 'sex') {
-        targetLevels = LEVELS.filter(lvl => lvl.id === '10');
-      } else if (randomSubmode === 'orgasm') {
-        targetLevels = LEVELS.filter(lvl => lvl.id === '11');
-      } else {
-        targetLevels = LEVELS.filter(lvl => lvl.id !== '10' && lvl.id !== '11');
-      }
-      
-      try {
-        const fetchPromises = targetLevels.map(async lvl => {
-          if (lvl.type === 'mutual') {
-            const res = await fetch(lvl.file);
-            if (res.ok) {
-                const data = await res.json();
-                data.forEach(url => {
-                    allFullRandomTasks.push({ url, target: 'mutual' });
-                    if (lvl.noTimer) noTimerUrls.add(url);
-                });
-            }
-          } else {
-            const resMan = await fetch(lvl.files[0]);
-            if (resMan.ok) {
-                const data = await resMan.json();
-                if (lvl.id === '11') {
-                    fullRandomOrgasmData.man.push(...data);
-                } else {
-                    data.forEach(url => {
-                        allFullRandomTasks.push({ url, target: 'man' });
-                    });
-                }
-                if (lvl.noTimer) data.forEach(url => noTimerUrls.add(url));
-            }
-            const resWoman = await fetch(lvl.files[1]);
-            if (resWoman.ok) {
-                const data = await resWoman.json();
-                if (lvl.id === '11') {
-                    fullRandomOrgasmData.woman.push(...data);
-                } else {
-                    data.forEach(url => {
-                        allFullRandomTasks.push({ url, target: 'woman' });
-                    });
-                }
-                if (lvl.noTimer) data.forEach(url => noTimerUrls.add(url));
-            }
-          }
-        });
-
-        await Promise.all(fetchPromises);
-
-        if (randomSubmode === 'orgasm') {
-            totalTasks = fullRandomOrgasmData.man.length + fullRandomOrgasmData.woman.length;
-            fullRandomOrgasmTurn = 'man';
-            updateWheelUI('man');
-        } else {
-            totalTasks = allFullRandomTasks.length;
-            updateWheelUI('full_random');
-        }
-
-        updateCounter();
-        elements.timerDisplay.textContent = timerToggle.checked ? '--:--' : '';
-        elements.gifWrapper.innerHTML = `<div class="message">Задания загружены!<br>Крутите колесо.</div>`;
-        checkGameStatus();
-        isDataLoaded = true;
-      } catch (error) {
-        elements.gifWrapper.innerHTML = `<div class="error message">❌ Ошибка загрузки: ${error.message}</div>`;
-      }
+    function loadFullRandomGame() {
+      return loadGame(submodeLevels(), 'Сбор всех заданий...', (tasks, by) => {
+        allFullRandomTasks = tasks.map(({ url, target }) => ({ url, target }));
+        fullRandomOrgasmData = { man: by('man'), woman: by('woman') };
+        fullRandomOrgasmTurn = 'man';
+        updateWheelUI(randomSubmode === 'orgasm' ? 'man' : 'full_random');
+      });
     }
 
     // --- ЛОГИКА ОЧЕРЕДИ RANDOM MODE ---
@@ -1126,10 +1052,24 @@
         currentTurnType = next;
     }
 
+    // Если у текущего игрока задания кончились, ход переходит дальше
+    function ensureTurn() {
+      const left = list => list.some(t => !usedTasks.includes(t));
+      if (gameMode === 'classic' && currentLevel.type !== 'mutual') {
+        if (!left(tasksData[currentGenderIndex === 0 ? 'man' : 'woman'])) currentGenderIndex = 1 - currentGenderIndex;
+      } else if (gameMode === 'random') {
+        if (!getAvailableRandom(currentTurnType).length) advanceTurnRandom();
+      } else if (gameMode === 'full_random' && randomSubmode === 'orgasm') {
+        if (!left(fullRandomOrgasmData[fullRandomOrgasmTurn])) fullRandomOrgasmTurn = fullRandomOrgasmTurn === 'man' ? 'woman' : 'man';
+      }
+    }
+
     // --- ПОЛУЧЕНИЕ ЗАДАНИЯ ---
     function getRandomUnusedTask() {
       let availableTasks = [];
       let selectedTask = null;
+      ensureTurn();
+      lastTurn = { gender: currentGenderIndex, random: currentTurnType, orgasm: fullRandomOrgasmTurn };
 
       if (gameMode === 'classic') {
           if (currentLevel.type === 'mutual') {
@@ -1185,6 +1125,7 @@
           }
       }
       
+      ensureTurn();
       updateCounter();
       return selectedTask;
     }
@@ -1231,16 +1172,18 @@
     }
 
     function showGif(taskUrl) {
+      const mySession = session;
       elements.gifWrapper.innerHTML = '<div class="message loading">...</div>';
       const img = new Image();
       img.onload = () => {
+        if (mySession !== session) return;
         elements.gifWrapper.innerHTML = '';
         elements.gifWrapper.appendChild(img);
-        checkGameStatus();
         elements.skipBtn.disabled = false;
         startTimer(taskUrl);
       };
       img.onerror = () => {
+        if (mySession !== session) return;
         elements.gifWrapper.innerHTML = '<div class="error message">Ошибка картинки</div>';
         elements.skipBtn.disabled = true;
       };
@@ -1250,8 +1193,19 @@
     function spinWheel() {
       if (!isGameStarted || isSpinning || elements.wheelContainer.classList.contains('disabled') || !isDataLoaded) return;
       
+      // Все задания показаны: экран завершения появляется только по следующему действию
+      if (totalTasks > 0 && usedTasks.length >= totalTasks) {
+        stopTimer();
+        currentTask = null;
+        elements.skipBtn.disabled = true;
+        checkGameStatus();
+        return;
+      }
+
       unlockAudio();
       stopTimer(); 
+      session++;
+      currentTask = null;
       elements.skipBtn.disabled = true; 
       isSpinning = true;
       
@@ -1259,7 +1213,7 @@
       rotationAngle += spinAmount;
       elements.wheel.style.transform = `rotate(${rotationAngle}deg)`;
 
-      setTimeout(() => {
+      spinTimeout = setTimeout(() => {
         isSpinning = false;
         
         const taskUrl = getRandomUnusedTask();
@@ -1303,13 +1257,20 @@
     function nextLevel() {
       if (!isGameStarted || gameMode !== 'classic') return;
 
+      // Незаконченный уровень пропускается только повторным нажатием
+      if (usedTasks.length < totalTasks && !confirmNext) {
+        elements.nextLevelBtn.textContent = 'Точно дальше? (→)';
+        confirmNext = setTimeout(resetNextConfirm, 3000);
+        return;
+      }
+
       if (currentLevelIndex < LEVELS.length - 1) {
         currentLevelIndex++;
         currentLevel = LEVELS[currentLevelIndex];
         loadCurrentLevel();
         unlockAudio(); 
       } else {
-        stopTimer();
+        cancelPending();
         elements.wheelContainer.classList.add('disabled');
         elements.gifWrapper.innerHTML = `<div class="message">🎉 ИГРА ЗАВЕРШЕНА! 🎉<br><button class="menu-btn" onclick="goToModeSelection()" style="margin-top:20px;">В главное меню</button></div>`;
       }
@@ -1319,27 +1280,20 @@
         if (!isGameStarted || isSpinning || elements.skipBtn.disabled) return;
         stopTimer(); 
 
-        const skippedTask = usedTasks.pop();
+        // Пропущенное остаётся в usedTasks и не выпадает снова; ход остаётся у того же игрока
         currentTask = null;
+        currentGenderIndex = lastTurn.gender;
+        currentTurnType = lastTurn.random;
+        fullRandomOrgasmTurn = lastTurn.orgasm;
+        ensureTurn();
 
-        if (gameMode === 'classic') {
-            if (currentLevel.type !== 'mutual') {
-                currentGenderIndex = (currentGenderIndex + 1) % 2; 
-                updateWheelUI(currentGenderIndex === 0 ? 'man' : 'woman');
-            }
+        if (gameMode === 'classic' && currentLevel.type !== 'mutual') {
+            updateWheelUI(currentGenderIndex === 0 ? 'man' : 'woman');
         } else if (gameMode === 'random') {
-            if (randomModeData.man.includes(skippedTask)) currentTurnType = 'man';
-            else if (randomModeData.woman.includes(skippedTask)) currentTurnType = 'woman';
-            else if (randomModeData.mutual.includes(skippedTask)) currentTurnType = 'mutual';
             updateWheelUI(currentTurnType);
         } else if (gameMode === 'full_random') {
-            if (randomSubmode === 'orgasm') {
-                if (fullRandomOrgasmData.man.includes(skippedTask)) fullRandomOrgasmTurn = 'man';
-                else if (fullRandomOrgasmData.woman.includes(skippedTask)) fullRandomOrgasmTurn = 'woman';
-                updateWheelUI(fullRandomOrgasmTurn);
-            } else {
-                elements.targetLabel.classList.remove('visible');
-            }
+            if (randomSubmode === 'orgasm') updateWheelUI(fullRandomOrgasmTurn);
+            else elements.targetLabel.classList.remove('visible');
         }
 
         updateCounter();
@@ -1365,7 +1319,7 @@
             event.preventDefault(); 
             spinWheel();
         }
-        if (event.code === 'ArrowRight' && gameMode === 'classic') {
+        if (event.code === 'ArrowRight' && !event.repeat && gameMode === 'classic') {
             nextLevel();
         }
         if (event.code === 'Enter') {
