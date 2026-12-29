@@ -191,8 +191,12 @@
       width: 100%;
       height: 100%;
       object-fit: contain;
+      flex: 1;
+      min-height: 0;
       border-radius: 20px;
     }
+
+    .task-text { padding: 10px 16px; text-align: center; line-height: 1.4; }
 
     .controls-wrapper {
       width: 100%;
@@ -647,17 +651,17 @@
 
     // Все уровни
     const LEVELS = [
-      { id: '1', name: 'Прелюдия в одежде', type: 'separate', files: ['1._Man_Prelude_v_odezde.json', '1.1_Woman_Prelude_v_odezde.json'] },
-      { id: '2', name: 'Ласки руками в одежде', type: 'separate', files: ['2._Man_Fingering_v_odezde.json', '2.1_Woman_Masturbation_v_odezde.json'] },
-      { id: '3', name: 'Оральные ласки в одежде', type: 'separate', files: ['3._Man_Cunnilingus_v_odezde.json', '3.1_Woman_Minet_v_odezde.json'] },
-      { id: '4', name: 'Взаимно в одежде', type: 'mutual', file: '4._Vzaimno_v_odezde.json' },
-      { id: '5', name: 'Раздевание', type: 'separate', files: ['5._Man_Razdevanie.json', '5.1_Woman_Razdevanie.json'] },
-      { id: '6', name: 'Прелюдия без одежды', type: 'separate', files: ['6._Man_Prelude_bez_odezdy.json', '6.1_Woman_Prelude_bez_odezdy.json'] },
-      { id: '7', name: 'Ласки руками без одежды', type: 'separate', files: ['7._Man_Fingering_bez_odezdy.json', '7.1_Woman_Masturbation_bez_odezdy.json'] },
-      { id: '8', name: 'Оральные ласки без одежды', type: 'separate', files: ['8._Man_Cunnilingus_bez_odezdy.json', '8.1_Woman_Minet_bez_odezdy.json'] },
-      { id: '9', name: 'Взаимно без одежды', type: 'mutual', file: '9._Vzaimno_bez_odezdy.json' },
-      { id: '10', name: 'Секс', type: 'separate', files: ['10._Man_Sex.json', '10.1_Womam_Sex.json'] },
-      { id: '11', name: 'Оргазм', type: 'separate', files: ['11._Man_Orgazm.json', '11.1_Woman_Orgazm.json'], noTimer: true }
+      { id: '1', name: 'Прелюдия в одежде', type: 'separate' },
+      { id: '2', name: 'Ласки руками в одежде', type: 'separate' },
+      { id: '3', name: 'Оральные ласки в одежде', type: 'separate' },
+      { id: '4', name: 'Взаимно в одежде', type: 'mutual' },
+      { id: '5', name: 'Раздевание', type: 'separate' },
+      { id: '6', name: 'Прелюдия без одежды', type: 'separate' },
+      { id: '7', name: 'Ласки руками без одежды', type: 'separate' },
+      { id: '8', name: 'Оральные ласки без одежды', type: 'separate' },
+      { id: '9', name: 'Взаимно без одежды', type: 'mutual' },
+      { id: '10', name: 'Секс', type: 'separate' },
+      { id: '11', name: 'Оргазм', type: 'separate' }
     ];
 
     // Переменные Classic режима
@@ -669,7 +673,6 @@
     // Переменные Random режима
     let randomModeData = { man: [], woman: [], mutual: [] };
     let currentTurnType = 'man'; 
-    let noTimerUrls = new Set(); 
 
     // Переменные Full Random режима
     let allFullRandomTasks = [];
@@ -846,16 +849,14 @@
             return;
         }
 
-        const isNoTimer = (gameMode === 'classic' && currentLevel.noTimer) || 
-                          ((gameMode === 'random' || gameMode === 'full_random') && noTimerUrls.has(taskUrl));
-
-        if (isNoTimer) {
+        const fixed = taskMeta.get(taskUrl)?.duration; // 0 = без таймера
+        if (fixed === 0) {
             elements.timerDisplay.textContent = '';
             return;
         }
 
         stopTimer();
-        let duration = Math.floor(Math.random() * (90 - 60 + 1)) + 60;
+        let duration = fixed || Math.floor(Math.random() * 31) + 60;
         updateTimerVisual(duration);
 
         timerInterval = setInterval(() => {
@@ -947,24 +948,15 @@
       currentTask = null;
     }
 
-    async function fetchJson(file) {
-      const res = await fetch(file);
-      if (!res.ok) throw new Error(`${file} не найден`);
-      return res.json();
-    }
+    let taskMeta = new Map(); // ссылка -> запись из tasks.json
 
     async function loadLevels(levels) {
-      const groups = await Promise.all(levels.map(async lvl => {
-        if (lvl.type === 'mutual') {
-          return (await fetchJson(lvl.file)).map(url => ({ url, target: 'mutual', lvl }));
-        }
-        const [man, woman] = await Promise.all(lvl.files.map(fetchJson));
-        return [
-          ...man.map(url => ({ url, target: 'man', lvl })),
-          ...woman.map(url => ({ url, target: 'woman', lvl }))
-        ];
-      }));
-      return groups.flat();
+      const res = await fetch('tasks.json');
+      if (!res.ok) throw new Error('tasks.json не найден');
+      const all = await res.json();
+      taskMeta = new Map(all.map(t => [t.media, t]));
+      const ids = levels.map(l => Number(l.id));
+      return all.filter(t => ids.includes(t.level)).map(t => ({ url: t.media, target: t.target }));
     }
 
     function submodeLevels() {
@@ -986,7 +978,6 @@
       try {
         const tasks = await loadLevels(levels);
         if (mySession !== session) return;
-        noTimerUrls = new Set(tasks.filter(t => t.lvl.noTimer).map(t => t.url));
         totalTasks = tasks.length;
         apply(tasks, target => tasks.filter(t => t.target === target).map(t => t.url));
         updateCounter();
@@ -1179,6 +1170,13 @@
         if (mySession !== session) return;
         elements.gifWrapper.innerHTML = '';
         elements.gifWrapper.appendChild(img);
+        const text = taskMeta.get(taskUrl)?.text;
+        if (text) {
+            const caption = document.createElement('div');
+            caption.className = 'task-text';
+            caption.textContent = text;
+            elements.gifWrapper.appendChild(caption);
+        }
         elements.skipBtn.disabled = false;
         startTimer(taskUrl);
       };
